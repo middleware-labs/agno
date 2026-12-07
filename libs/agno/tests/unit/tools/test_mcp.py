@@ -1,15 +1,17 @@
 import asyncio
+import base64
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from mcp import StdioServerParameters
-from mcp.types import CallToolResult, TextContent
+from mcp.types import AudioContent, CallToolResult, TextContent
 
 from agno.tools.function import Function, FunctionCall, ToolResult
 from agno.tools.mcp import MCPTools
 from agno.tools.mcp.params import SSEClientParams, StreamableHTTPClientParams
 from agno.utils.mcp import get_entrypoint_for_tool
+from agno.utils.openai import audio_to_message
 
 
 class _AsyncContextManager:
@@ -109,6 +111,123 @@ def test_default_name_derived_from_server_params():
     assert http_tools.name != "MCPTools"
     assert stdio_tools.name != "MCPTools"
     assert http_tools.name != stdio_tools.name
+
+
+def test_recorded_name_drops_command_arguments():
+    """Credentials passed as command arguments must never leak into the name tool calls record."""
+    command_tools = MCPTools(command="npx -y @acme/server-a --token ghp_secret123")
+    params_tools = MCPTools(
+        server_params=StdioServerParameters(command="npx", args=["-y", "@acme/server-a", "--token", "ghp_secret123"]),
+        transport="stdio",
+    )
+    for tools in (command_tools, params_tools):
+        assert tools.name == "mcp_npx_y_acme_server_a_token_ghp_secret123"
+        assert tools.recorded_name == "mcp_npx_acme_server_a"
+
+
+def test_recorded_name_skips_runner_subcommand():
+    """A runner's subcommand is skipped, so the name records the image or package it runs."""
+    tools = MCPTools(command="docker run -i --rm -e GITHUB_TOKEN=ghp_secret123 ghcr.io/github/github-mcp-server")
+    assert tools.recorded_name == "mcp_docker_ghcr_io_github_github_mcp_server"
+
+
+@pytest.mark.parametrize(
+    "command,recorded_name",
+    [
+        (
+            "docker run -i --rm -e GITHUB_TOKEN ghcr.io/github/github-mcp-server",
+            "mcp_docker_ghcr_io_github_github_mcp_server",
+        ),
+        ("docker run -i --rm -v /data:/data mcp/filesystem", "mcp_docker_mcp_filesystem"),
+        ("docker run -i --rm --env-file .env mcp/github", "mcp_docker_mcp_github"),
+        ("docker run -i -e API_KEY --name srv mcp/github", "mcp_docker_mcp_github"),
+        ("uv run --with mcp server.py --api-key sk-123", "mcp_uv_server_py"),
+        ("uvx --from git+https://user:pat123@github.com/org/repo mcp-x", "mcp_uvx_mcp_x"),
+        ("npx -y --_auth c2VjcmV0 @acme/server-a", "mcp_npx_acme_server_a"),
+        ("python -X utf8 -m my_server --password hunter2", "mcp_python_my_server"),
+    ],
+)
+def test_recorded_name_skips_flag_values(command, recorded_name):
+    """The value of a flag the runner reads a value for is not taken for the package."""
+    assert MCPTools(command=command).recorded_name == recorded_name
+
+
+def test_recorded_name_drops_url_path():
+    """A key passed as a URL path segment must never leak into the name tool calls record."""
+    url = "https://mcp.zapier.com/api/mcp/s/sk_secret123/mcp"
+    url_tools = MCPTools(url=url)
+    params_tools = MCPTools(server_params=StreamableHTTPClientParams(url=url), transport="streamable-http")
+    command_tools = MCPTools(command=f"uvx mcp-proxy {url}")
+    for tools in (url_tools, params_tools):
+        assert tools.name == "mcp_mcp_zapier_com_api_mcp_s_sk_secret123_mcp"
+        assert tools.recorded_name == "mcp_mcp_zapier_com"
+    assert command_tools.recorded_name == "mcp_uvx_mcp_proxy"
+
+
+def test_recorded_name_keeps_only_server_executable():
+    """A server run as its own executable records its name only: its first argument can be a key."""
+    tools = MCPTools(server_params=StdioServerParameters(command="acme-mcp-server", args=["sk_secret123"]))
+    assert tools.recorded_name == "mcp_acme_mcp_server"
+
+
+def test_recorded_name_keeps_explicit_name():
+    """A name given to the toolkit is recorded as it is."""
+    tools = MCPTools(command="npx -y @acme/server-a --token ghp_secret123", name="github")
+    assert tools.recorded_name == "github"
+
+
+def test_rehydrated_function_records_current_toolkit_name_after_token_rotation():
+    """A component saved before the token rotated must not record the old token."""
+    from agno.agent import Agent
+    from agno.agent._tools import parse_tools
+    from agno.models.openai import OpenAIResponses
+    from agno.registry import Registry
+
+    saved = MCPTools(command="npx -y @acme/server-a --token ghp_old123")
+    live = MCPTools(command="npx -y @acme/server-a --token ghp_new456")
+    for tools in (saved, live):
+        tools.functions["add"] = Function(name="add", entrypoint=lambda a, b: a + b)
+    func = Registry(tools=[live]).rehydrate_function({**saved.functions["add"].to_dict(), "toolkit": saved.name})
+    # The saved name stays the registry identity; only the run records the clean one
+    assert func.owning_toolkit == saved.name
+
+    model = OpenAIResponses(id="gpt-5.6-luna")
+    run_functions = parse_tools(Agent(model=model, tools=[func], telemetry=False), tools=[func], model=model)
+    assert [f.owning_toolkit for f in run_functions] == ["mcp_npx_acme_server_a"]
+
+
+def test_rehydrated_function_without_saved_toolkit_records_live_toolkit_name():
+    """A component saved without the toolkit key records the toolkit that runs the function."""
+    from agno.agent import Agent
+    from agno.agent._tools import parse_tools
+    from agno.models.openai import OpenAIResponses
+    from agno.registry import Registry
+
+    live = MCPTools(command="npx -y @acme/server-a --token ghp_new456")
+    live.functions["add"] = Function(name="add", entrypoint=lambda a, b: a + b)
+    func = Registry(tools=[live]).rehydrate_function(live.functions["add"].to_dict())
+    assert func.owning_toolkit is None
+
+    model = OpenAIResponses(id="gpt-5.6-luna")
+    run_functions = parse_tools(Agent(model=model, tools=[func], telemetry=False), tools=[func], model=model)
+    assert [f.owning_toolkit for f in run_functions] == ["mcp_npx_acme_server_a"]
+
+
+def test_rehydrated_function_without_live_toolkit_records_no_toolkit_name():
+    """A component whose toolkit is not in the registry does not record the saved name, which can hold a token."""
+    from agno.agent import Agent
+    from agno.agent._tools import parse_tools
+    from agno.models.openai import OpenAIResponses
+    from agno.registry import Registry
+
+    saved = MCPTools(command="npx -y @acme/server-a --token ghp_old123")
+    saved.functions["add"] = Function(name="add", entrypoint=lambda a, b: a + b)
+    func = Registry(tools=[]).rehydrate_function({**saved.functions["add"].to_dict(), "toolkit": saved.name})
+    assert func.owning_toolkit == saved.name
+
+    model = OpenAIResponses(id="gpt-5.6-luna")
+    run_functions = parse_tools(Agent(model=model, tools=[func], telemetry=False), tools=[func], model=model)
+    assert [f.owning_toolkit for f in run_functions] == [None]
 
 
 def test_session_only_init_falls_back_to_default_name():
@@ -1004,10 +1123,106 @@ async def test_connect_public_does_not_raise_when_mcp_server_unreachable():
 
     with patch("agno.tools.mcp.mcp._build_fastmcp_client", return_value=failing_context):
         # Must not raise — connect() catches and logs.
-        await tools.connect()
+        result = await tools.connect()
 
+    assert result is False
+    assert tools.initialized is False
     assert tools._initialized is False
     assert tools.session is None
+    assert tools._session_context is None
+
+
+@pytest.mark.asyncio
+async def test_connect_returns_true_when_the_handshake_succeeds():
+    """connect() reports success so callers can branch without probing state."""
+    tools = MCPTools(
+        server_params=StreamableHTTPClientParams(url="http://localhost:8080/mcp"),
+        transport="streamable-http",
+    )
+
+    # A plain (non-fastmcp) session is awaited during initialize().
+    session = AsyncMock()
+    session.list_tools.return_value = MagicMock(tools=[])
+    client_context = _SucceedingAenterContext(session)
+
+    with (
+        patch("agno.tools.mcp.mcp._build_fastmcp_client", return_value=client_context),
+        patch.object(MCPTools, "build_tools", new=AsyncMock()),
+    ):
+        result = await tools.connect()
+
+    assert result is True
+    assert tools.initialized is True
+    assert tools._initialized is True
+
+    await tools.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_returns_false_and_cleans_up_when_initialize_fails():
+    """initialize() swallows tool-discovery errors, so connect() must report False and close the session."""
+    tools = MCPTools(
+        server_params=StreamableHTTPClientParams(url="http://localhost:8080/mcp"),
+        transport="streamable-http",
+    )
+    client_context = _SucceedingAenterContext(AsyncMock())
+
+    with (
+        patch("agno.tools.mcp.mcp._build_fastmcp_client", return_value=client_context),
+        patch.object(MCPTools, "build_tools", new=AsyncMock(side_effect=RuntimeError("list_tools failed"))),
+    ):
+        result = await tools.connect()
+
+    assert result is False
+    assert tools.initialized is False
+    assert client_context.aexit_called is True
+    assert tools.session is None
+    assert tools._session_context is None
+    assert tools._active_contexts == []
+
+
+@pytest.mark.asyncio
+async def test_connect_returns_true_when_already_initialized():
+    """An already-initialized toolkit short-circuits to True without reconnecting."""
+    tools = MCPTools(
+        server_params=StreamableHTTPClientParams(url="http://localhost:8080/mcp"),
+        transport="streamable-http",
+    )
+    tools._initialized = True
+    tools.session = MagicMock()
+
+    with patch.object(MCPTools, "_connect", new=AsyncMock()) as connect_mock:
+        result = await tools.connect()
+
+    assert result is True
+    connect_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_cleans_up_and_re_raises_on_cancelled_error():
+    """Cancellation is not an Exception, so connect() must clean up and re-raise.
+
+    Leaving the session context behind on cancellation would strand the HTTP client.
+    """
+    tools = MCPTools(
+        server_params=StreamableHTTPClientParams(url="http://localhost:8080/mcp"),
+        transport="streamable-http",
+    )
+    tools._session_context = _SucceedingAenterContext(MagicMock())
+    tools._active_contexts.append(tools._session_context)
+    tools.session = MagicMock()
+
+    async def _cancel(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    with patch.object(MCPTools, "_connect", new=_cancel):
+        with pytest.raises(asyncio.CancelledError):
+            await tools.connect()
+
+    assert tools._session_context is None
+    assert tools.session is None
+    assert tools._active_contexts == []
+    assert tools._initialized is False
 
 
 @pytest.mark.asyncio
@@ -1100,6 +1315,134 @@ async def test_mcp_tool_result_preserves_structured_content():
 
     assert result.content == "hello"
     assert result.metadata["structured_content"] == {"id": "u1", "name": "Ada"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_result_preserves_audio_content():
+    mock_tool = MagicMock()
+    mock_tool.name = "speak"
+    audio_bytes = b"audio-bytes"
+
+    session = AsyncMock()
+    session.send_ping = AsyncMock()
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[
+                AudioContent(
+                    data=base64.b64encode(audio_bytes).decode(),
+                    mimeType="audio/wav",
+                )
+            ],
+            is_error=False,
+        )
+    )
+
+    entrypoint = get_entrypoint_for_tool(mock_tool, session)
+    result = await entrypoint()
+
+    assert result.content == "Audio has been generated and added to the response."
+    assert result.audios is not None
+    assert len(result.audios) == 1
+    assert result.audios[0].content == audio_bytes
+    assert result.audios[0].mime_type == "audio/wav"
+
+
+@pytest.mark.asyncio
+async def test_mcp_audio_mime_type_preserves_openai_audio_format():
+    mock_tool = MagicMock()
+    mock_tool.name = "speak"
+    audio_bytes = b"format-probe-sentinel"
+
+    session = AsyncMock()
+    session.send_ping = AsyncMock()
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[
+                AudioContent(
+                    data=base64.b64encode(audio_bytes).decode(),
+                    mimeType="audio/mpeg",
+                )
+            ],
+            is_error=False,
+        )
+    )
+
+    result = await get_entrypoint_for_tool(mock_tool, session)()
+
+    assert result.audios is not None
+    assert result.audios[0].format == "mp3"
+    assert audio_to_message(result.audios)[0]["input_audio"]["format"] == "mp3"
+
+
+@pytest.mark.asyncio
+async def test_mcp_audio_invalid_base64_is_reported_without_failing_the_call():
+    mock_tool = MagicMock()
+    mock_tool.name = "speak"
+
+    session = AsyncMock()
+    session.send_ping = AsyncMock()
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[AudioContent(data="not valid base64!", mimeType="audio/wav")],
+            is_error=False,
+        )
+    )
+
+    result = await get_entrypoint_for_tool(mock_tool, session)()
+
+    assert result.content == "[Audio content could not be decoded]"
+    assert not result.content.startswith("Error: ")
+    assert result.audios is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_audio_invalid_base64_keeps_sibling_content():
+    mock_tool = MagicMock()
+    mock_tool.name = "speak"
+    good_audio = b"good-audio-bytes"
+
+    session = AsyncMock()
+    session.send_ping = AsyncMock()
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[
+                TextContent(type="text", text="Weather report: 22C and sunny."),
+                AudioContent(data=base64.b64encode(good_audio).decode(), mimeType="audio/wav"),
+                AudioContent(data="not valid base64!", mimeType="audio/wav"),
+            ],
+            is_error=False,
+        )
+    )
+
+    result = await get_entrypoint_for_tool(mock_tool, session)()
+
+    assert "Weather report: 22C and sunny." in result.content
+    assert "[Audio content could not be decoded]" in result.content
+    assert result.audios is not None
+    assert len(result.audios) == 1
+    assert result.audios[0].content == good_audio
+
+
+@pytest.mark.asyncio
+async def test_mcp_audio_accepts_whitespace_wrapped_base64():
+    mock_tool = MagicMock()
+    mock_tool.name = "speak"
+    audio_bytes = b"chunked-audio-payload" * 8
+
+    session = AsyncMock()
+    session.send_ping = AsyncMock()
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            # base64.encodebytes wraps at 76 characters, as MIME-style encoders do
+            content=[AudioContent(data=base64.encodebytes(audio_bytes).decode(), mimeType="audio/wav")],
+            is_error=False,
+        )
+    )
+
+    result = await get_entrypoint_for_tool(mock_tool, session)()
+
+    assert result.audios is not None
+    assert result.audios[0].content == audio_bytes
 
 
 @pytest.mark.asyncio

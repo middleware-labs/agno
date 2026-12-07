@@ -38,7 +38,7 @@ class LanceDb(VectorDb):
         search_type: The search type to use when searching for documents.
         distance: The distance metric to use when searching for documents.
         nprobes: The number of probes to use when searching for documents.
-        reranker: The reranker to use when reranking documents.
+        reranker: The reranker to use when reranking documents. Deprecated: pass the reranker to Knowledge instead.
         on_bad_vectors: What to do if the vector is bad. One of "error", "drop", "fill", "null".
         fill_value: The value to fill the vector with if on_bad_vectors is "fill".
     """
@@ -979,6 +979,9 @@ class LanceDb(VectorDb):
         """Delete content by metadata."""
         if self.table is None:
             log_error("Table not initialized")
+            return False
+        if not metadata:
+            log_warning("No metadata provided for deletion; refusing to match every row.")
             return False
 
         try:
