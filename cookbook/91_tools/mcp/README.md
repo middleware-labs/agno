@@ -57,6 +57,10 @@ This example shows how to choose which MCP protocol era `MCPTools` negotiates. T
 
 This example connects to Magic Hour's hosted MCP server to create images and videos. It shows bearer authentication, long-running render handling, reuse of project IDs after timeouts, and exact output URL retrieval.
 
+14. GetYouTubeTranscript Agent (`getyoutubetranscript.py`)
+
+This example connects to GetYouTubeTranscript's hosted MCP server to read and research YouTube videos: transcripts in any caption language a video has, YouTube search, and channel and playlist data. It shows bearer authentication and quoting with timestamps.
+
 ## Getting Started
 
 ### Prerequisites
@@ -76,13 +80,7 @@ Export your API keys:
 export OPENAI_API_KEY="your_openai_api_key"
 ```
 
-For the Magic Hour example, create a key in the [developer dashboard](https://magichour.ai/developer) and export it:
-
-```bash
-export MAGIC_HOUR_API_KEY="your_magic_hour_api_key"
-```
-
-> For the GitHub example, create a Github PAT following [these steps](https://github.com/modelcontextprotocol/servers/tree/main/src/github#setup).
+> For the GitHub example, create a Github PAT following [these steps](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/github#setup).
 
 ### Run the Examples
 
@@ -94,6 +92,7 @@ python structured_content.py
 python emem.py
 python peer_cash.py
 python magic_hour.py
+python getyoutubetranscript.py
 ```
 
 ## How It Works
@@ -117,4 +116,4 @@ You can modify these examples to:
 ## More Information
 
 - Read more about [MCP](https://modelcontextprotocol.io/introduction)
-- Read about [Agno's MCP integration](https://docs.agno.com/tools/mcp)
+- Read about [Agno's MCP integration](https://docs.agno.com/tools/mcp/overview)
